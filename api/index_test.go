@@ -81,3 +81,38 @@ func TestMergeUniqueMatches(t *testing.T) {
 		t.Fatalf("expected 2 accumulated cached matches, got %d", len(cached))
 	}
 }
+
+func TestHandler_RateLimit(t *testing.T) {
+	resetRateLimiterForTest()
+	t.Setenv("MAX_REQ_PER_MIN", "3")
+
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/account/riotid?gameName=onlyname", nil)
+		req.Header.Set("X-Forwarded-For", "203.0.113.10")
+		w := httptest.NewRecorder()
+		Handler(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("request %d expected 400 (passed rate limit), got %d", i+1, w.Code)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/account/riotid?gameName=onlyname", nil)
+	req.Header.Set("X-Forwarded-For", "203.0.113.10")
+	w := httptest.NewRecorder()
+	Handler(w, req)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 4th request, got %d", w.Code)
+	}
+	if w.Header().Get("Retry-After") != "60" {
+		t.Fatalf("expected Retry-After: 60, got %q", w.Header().Get("Retry-After"))
+	}
+
+	// /api/ping should bypass rate limit
+	pingReq := httptest.NewRequest(http.MethodGet, "/api/ping", nil)
+	pingReq.Header.Set("X-Forwarded-For", "203.0.113.10")
+	pingW := httptest.NewRecorder()
+	Handler(pingW, pingReq)
+	if pingW.Code != http.StatusOK {
+		t.Fatalf("expected /api/ping to bypass rate limit with 200, got %d", pingW.Code)
+	}
+}

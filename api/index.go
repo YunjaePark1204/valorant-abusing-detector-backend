@@ -31,7 +31,80 @@ var (
 	memMatchMu    sync.RWMutex
 	memMatchCache = make(map[string][]map[string]interface{})
 	memMatchOrder []string
+
+	rateLimitMu sync.Mutex
+	ipRateMap   = make(map[string]*ipRateWindow)
 )
+
+type ipRateWindow struct {
+	count   int
+	resetAt time.Time
+}
+
+func maxReqPerMin() int {
+	if raw := strings.TrimSpace(os.Getenv("MAX_REQ_PER_MIN")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 30
+}
+
+func extractClientIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		parts := strings.Split(xff, ",")
+		if ip := strings.TrimSpace(parts[0]); ip != "" {
+			return ip
+		}
+	}
+	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+		return realIP
+	}
+	addr := strings.TrimSpace(r.RemoteAddr)
+	if idx := strings.LastIndex(addr, ":"); idx > 0 {
+		return addr[:idx]
+	}
+	if addr == "" {
+		return "unknown"
+	}
+	return addr
+}
+
+func allowIPRequest(ip string) bool {
+	now := time.Now()
+	limit := maxReqPerMin()
+
+	rateLimitMu.Lock()
+	defer rateLimitMu.Unlock()
+
+	if len(ipRateMap) > 1000 {
+		for k, v := range ipRateMap {
+			if now.After(v.resetAt) {
+				delete(ipRateMap, k)
+			}
+		}
+	}
+
+	win, exists := ipRateMap[ip]
+	if !exists || now.After(win.resetAt) {
+		ipRateMap[ip] = &ipRateWindow{
+			count:   1,
+			resetAt: now.Add(time.Minute),
+		}
+		return true
+	}
+	if win.count >= limit {
+		return false
+	}
+	win.count++
+	return true
+}
+
+func resetRateLimiterForTest() {
+	rateLimitMu.Lock()
+	defer rateLimitMu.Unlock()
+	ipRateMap = make(map[string]*ipRateWindow)
+}
 
 func loadDotEnvIfPresent(path string) {
 	f, err := os.Open(path)
@@ -126,6 +199,13 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if r.URL.Path != "/api/ping" && !allowIPRequest(extractClientIP(r)) {
+		w.Header().Set("Retry-After", "60")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"요청이 너무 많습니다. 1분 후 다시 시도해주세요."}`))
 		return
 	}
 	router.ServeHTTP(w, r)
