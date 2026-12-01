@@ -23,18 +23,59 @@ import (
 )
 
 var (
-	mongoClient  *mongo.Client
-	henrikAPIKey string
-	httpClient   *http.Client
-	router       *gin.Engine
+	mongoClient        *mongo.Client
+	henrikAPIKey       string
+	httpClient         *http.Client
+	snapshotHTTPClient *http.Client
+	router             *gin.Engine
 
 	memMatchMu    sync.RWMutex
 	memMatchCache = make(map[string][]map[string]interface{})
 	memMatchOrder []string
 
+	leaderboardCacheMu sync.RWMutex
+	leaderboardCache   = make(map[string]cachedLeaderboard)
+
 	rateLimitMu sync.Mutex
 	ipRateMap   = make(map[string]*ipRateWindow)
+
+	validLeaderboardRegions = map[string]bool{
+		"kr":    true,
+		"ap":    true,
+		"na":    true,
+		"eu":    true,
+		"br":    true,
+		"latam": true,
+	}
 )
+
+type cachedLeaderboard struct {
+	updatedAt string
+	players   []LeaderboardPlayer
+	fetchedAt time.Time
+}
+
+type LeaderboardPlayer struct {
+	Rank          int      `json:"rank"`
+	PUUID         string   `json:"puuid"`
+	Name          string   `json:"name"`
+	Tag           string   `json:"tag"`
+	IsAnonymized  bool     `json:"isAnonymized"`
+	Tier          int      `json:"tier"`
+	RR            int      `json:"rr"`
+	Wins          int      `json:"wins"`
+	PreviousNames []string `json:"previousNames,omitempty"`
+}
+
+type nameHistoryEntry struct {
+	PUUID  string
+	Name   string
+	Tag    string
+	Region string
+	Rank   int
+	Tier   int
+	RR     int
+}
 
 type ipRateWindow struct {
 	count   int
@@ -151,6 +192,7 @@ func init() {
 
 	henrikAPIKey = os.Getenv("HENRIK_API_KEY")
 	httpClient = &http.Client{Timeout: 6 * time.Second}
+	snapshotHTTPClient = &http.Client{Timeout: 12 * time.Second}
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
@@ -161,6 +203,9 @@ func init() {
 	})
 	r.GET("/api/account/riotid", getAccount)
 	r.GET("/api/player/matches/:puuid", getMatches)
+	r.GET("/api/leaderboard/:region", getLeaderboard)
+	r.GET("/api/cron/snapshot", snapshotLeaderboard)
+	r.POST("/api/cron/snapshot", snapshotLeaderboard)
 
 	router = r
 }
@@ -201,7 +246,9 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	if r.URL.Path != "/api/ping" && !allowIPRequest(extractClientIP(r)) {
+	if r.URL.Path != "/api/ping" &&
+		!(r.URL.Path == "/api/cron/snapshot" && isValidCronRequest(r)) &&
+		!allowIPRequest(extractClientIP(r)) {
 		w.Header().Set("Retry-After", "60")
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -244,6 +291,13 @@ func getAccount(c *gin.Context) {
 				}
 			}
 			if updatedAt > 0 && (now-updatedAt) < cacheTTLSeconds {
+				if p, ok := cached["puuid"].(string); ok && p != "" {
+					known := fetchKnownNamesMap(ctx, []string{p})
+					curID := formatAccountRiotID(cached["name"], cached["tag"])
+					if prev := mergePreviousNames(curID, nil, known[p]); len(prev) > 0 {
+						cached["previousNames"] = prev
+					}
+				}
 				c.JSON(http.StatusOK, cached)
 				return
 			}
@@ -322,6 +376,23 @@ func getAccount(c *gin.Context) {
 				bson.M{"$set": userData},
 				options.Update().SetUpsert(true),
 			)
+
+			actualName, _ := userData["name"].(string)
+			actualTag, _ := userData["tag"].(string)
+			actualRegion, _ := userData["region"].(string)
+			if actualName != "" {
+				recordPlayerNames(ctx, []nameHistoryEntry{{
+					PUUID:  puuid,
+					Name:   actualName,
+					Tag:    actualTag,
+					Region: actualRegion,
+				}})
+			}
+			known := fetchKnownNamesMap(ctx, []string{puuid})
+			curID := formatAccountRiotID(userData["name"], userData["tag"])
+			if prev := mergePreviousNames(curID, nil, known[puuid]); len(prev) > 0 {
+				userData["previousNames"] = prev
+			}
 		}
 	}
 
@@ -485,6 +556,25 @@ func getMatches(c *gin.Context) {
 			if len(writeModels) > 0 {
 				_, _ = col.BulkWrite(ctx, writeModels, options.BulkWrite().SetOrdered(false))
 			}
+
+			var nameEntries []nameHistoryEntry
+			for _, m := range newMatches {
+				if pm := detector.ParseMatch(m); pm != nil {
+					for _, p := range pm.Players {
+						if p.PUUID != "" && p.Name != "" {
+							nameEntries = append(nameEntries, nameHistoryEntry{
+								PUUID:  p.PUUID,
+								Name:   p.Name,
+								Tag:    p.Tag,
+								Region: region,
+							})
+						}
+					}
+				}
+			}
+			if len(nameEntries) > 0 {
+				recordPlayerNames(ctx, nameEntries)
+			}
 		}
 
 		queryFilter := bson.M{
@@ -533,6 +623,39 @@ func getMatches(c *gin.Context) {
 
 	analysis := detector.AnalyzeMatches(finalMatches, puuid, mode)
 
+	if mongoClient != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		allPUUIDs := make([]string, 0, len(analysis.Players)+1)
+		allPUUIDs = append(allPUUIDs, puuid)
+		for _, p := range analysis.Players {
+			if p.PUUID != "" {
+				allPUUIDs = append(allPUUIDs, p.PUUID)
+			}
+		}
+		knownMap := fetchKnownNamesMap(ctx, allPUUIDs)
+		if len(knownMap) > 0 {
+			targetCurrent := ""
+			if len(analysis.History) > 0 {
+				for _, part := range analysis.History[0].Participants {
+					if part.IsTarget {
+						targetCurrent = part.FullName
+						break
+					}
+				}
+			}
+			analysis.TargetPreviousNames = mergePreviousNames(targetCurrent, analysis.TargetPreviousNames, knownMap[puuid])
+			for i := range analysis.Players {
+				analysis.Players[i].PreviousNames = mergePreviousNames(
+					analysis.Players[i].Name,
+					analysis.Players[i].PreviousNames,
+					knownMap[analysis.Players[i].PUUID],
+				)
+			}
+		}
+	}
+
 	warning := ""
 	if rateLimited {
 		if analysis.MatchesCount > 0 {
@@ -544,18 +667,19 @@ func getMatches(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"matchesCount":    analysis.MatchesCount,
-		"modeFilter":      analysis.ModeFilter,
-		"abusingDetected": analysis.AbusingDetected,
-		"summary":         analysis.Summary,
-		"details":         analysis.Details,
-		"players":         analysis.Players,
-		"history":         analysis.History,
-		"fetchedNewCount": len(newMatches),
-		"nextStart":       start + pages*pageSize,
-		"hasMore":         lastPageCount >= pageSize || len(newMatches) >= pages*pageSize,
-		"rateLimited":     rateLimited,
-		"warning":         warning,
+		"matchesCount":        analysis.MatchesCount,
+		"modeFilter":          analysis.ModeFilter,
+		"abusingDetected":     analysis.AbusingDetected,
+		"targetPreviousNames": analysis.TargetPreviousNames,
+		"summary":             analysis.Summary,
+		"details":             analysis.Details,
+		"players":             analysis.Players,
+		"history":             analysis.History,
+		"fetchedNewCount":     len(newMatches),
+		"nextStart":           start + pages*pageSize,
+		"hasMore":             lastPageCount >= pageSize || len(newMatches) >= pages*pageSize,
+		"rateLimited":         rateLimited,
+		"warning":             warning,
 	})
 }
 
@@ -649,4 +773,389 @@ func mergeUniqueMatches(primary, extra []map[string]interface{}) []map[string]in
 		merged = append(merged, m)
 	}
 	return merged
+}
+
+func isValidCronRequest(r *http.Request) bool {
+	secret := strings.TrimSpace(os.Getenv("CRON_SECRET"))
+	if secret == "" {
+		return true
+	}
+	if r.Header.Get("Authorization") == "Bearer "+secret {
+		return true
+	}
+	return r.URL.Query().Get("secret") == secret
+}
+
+func formatAccountRiotID(nameVal, tagVal interface{}) string {
+	name, _ := nameVal.(string)
+	tag, _ := tagVal.(string)
+	name = strings.TrimSpace(name)
+	tag = strings.TrimSpace(tag)
+	if name == "" {
+		return ""
+	}
+	if tag == "" {
+		return name
+	}
+	return name + "#" + tag
+}
+
+func mergePreviousNames(currentRiotID string, existing, dbKnown []string) []string {
+	combined := make([]string, 0, len(existing)+len(dbKnown))
+	combined = append(combined, existing...)
+	combined = append(combined, dbKnown...)
+	return detector.CollectPreviousNames(currentRiotID, combined)
+}
+
+func recordPlayerNames(ctx context.Context, entries []nameHistoryEntry) int {
+	if mongoClient == nil || len(entries) == 0 {
+		return 0
+	}
+
+	dedup := make(map[string]nameHistoryEntry, len(entries))
+	ordered := make([]nameHistoryEntry, 0, len(entries))
+	for _, e := range entries {
+		puuid := strings.TrimSpace(e.PUUID)
+		name := strings.TrimSpace(e.Name)
+		if puuid == "" || name == "" {
+			continue
+		}
+		e.PUUID = puuid
+		e.Name = name
+		e.Tag = strings.TrimSpace(e.Tag)
+		if _, exists := dedup[puuid]; !exists {
+			ordered = append(ordered, e)
+		}
+		dedup[puuid] = e
+	}
+	if len(ordered) == 0 {
+		return 0
+	}
+
+	col := mongoClient.Database("valorant").Collection("playerNameHistory")
+	now := time.Now().Unix()
+
+	const chunkSize = 1000
+	for i := 0; i < len(ordered); i += chunkSize {
+		end := i + chunkSize
+		if end > len(ordered) {
+			end = len(ordered)
+		}
+		models := make([]mongo.WriteModel, 0, end-i)
+		for _, item := range ordered[i:end] {
+			e := dedup[item.PUUID]
+			riotID := e.Name
+			if e.Tag != "" {
+				riotID = e.Name + "#" + e.Tag
+			}
+			setFields := bson.M{
+				"puuid":         e.PUUID,
+				"currentName":   e.Name,
+				"currentTag":    e.Tag,
+				"currentRiotId": riotID,
+				"updatedAt":     now,
+			}
+			if e.Region != "" {
+				setFields["region"] = strings.ToLower(e.Region)
+			}
+			if e.Rank > 0 {
+				setFields["lastRank"] = e.Rank
+				setFields["lastTier"] = e.Tier
+				setFields["lastRR"] = e.RR
+			}
+
+			update := bson.M{
+				"$set":         setFields,
+				"$setOnInsert": bson.M{"firstSeenAt": now},
+				"$addToSet":    bson.M{"knownRiotIds": riotID},
+			}
+			model := mongo.NewUpdateOneModel().
+				SetFilter(bson.M{"puuid": e.PUUID}).
+				SetUpdate(update).
+				SetUpsert(true)
+			models = append(models, model)
+		}
+		if len(models) > 0 {
+			_, _ = col.BulkWrite(ctx, models, options.BulkWrite().SetOrdered(false))
+		}
+	}
+
+	return len(ordered)
+}
+
+func fetchKnownNamesMap(ctx context.Context, puuids []string) map[string][]string {
+	if mongoClient == nil || len(puuids) == 0 {
+		return nil
+	}
+
+	unique := make([]string, 0, len(puuids))
+	seen := make(map[string]struct{}, len(puuids))
+	for _, p := range puuids {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		unique = append(unique, p)
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+
+	col := mongoClient.Database("valorant").Collection("playerNameHistory")
+	opts := options.Find().SetProjection(bson.M{"puuid": 1, "knownRiotIds": 1})
+	cursor, err := col.Find(ctx, bson.M{"puuid": bson.M{"$in": unique}}, opts)
+	if err != nil {
+		return nil
+	}
+	defer cursor.Close(ctx)
+
+	type historyDoc struct {
+		PUUID        string   `bson:"puuid"`
+		KnownRiotIDs []string `bson:"knownRiotIds"`
+	}
+	var docs []historyDoc
+	if err := cursor.All(ctx, &docs); err != nil {
+		return nil
+	}
+
+	out := make(map[string][]string, len(docs))
+	for _, d := range docs {
+		if d.PUUID != "" && len(d.KnownRiotIDs) > 0 {
+			out[d.PUUID] = d.KnownRiotIDs
+		}
+	}
+	return out
+}
+
+type henrikLeaderboardPlayer struct {
+	PUUID        string `json:"puuid"`
+	Name         string `json:"name"`
+	Tag          string `json:"tag"`
+	IsAnonymized bool   `json:"is_anonymized"`
+	Rank         int    `json:"leaderboard_rank"`
+	Tier         int    `json:"tier"`
+	RR           int    `json:"rr"`
+	Wins         int    `json:"wins"`
+}
+
+func fetchHenrikLeaderboard(region string, size int) (string, []henrikLeaderboardPlayer, int, error) {
+	u := fmt.Sprintf(
+		"https://api.henrikdev.xyz/valorant/v3/leaderboard/%s/pc?size=%d",
+		url.PathEscape(region),
+		size,
+	)
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return "", nil, 0, err
+	}
+	if henrikAPIKey != "" {
+		req.Header.Add("Authorization", henrikAPIKey)
+	}
+
+	resp, err := snapshotHTTPClient.Do(req)
+	if err != nil {
+		return "", nil, 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", nil, resp.StatusCode, fmt.Errorf("leaderboard upstream status %d", resp.StatusCode)
+	}
+
+	var payload struct {
+		Data struct {
+			UpdatedAt string                    `json:"updated_at"`
+			Players   []henrikLeaderboardPlayer `json:"players"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", nil, resp.StatusCode, err
+	}
+	return payload.Data.UpdatedAt, payload.Data.Players, resp.StatusCode, nil
+}
+
+func getLeaderboard(c *gin.Context) {
+	region := strings.ToLower(strings.TrimSpace(c.Param("region")))
+	if !validLeaderboardRegions[region] {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "지원하지 않는 서버입니다. (kr, ap, na, eu, br, latam)"})
+		return
+	}
+
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "100"))
+	if limit < 10 {
+		limit = 10
+	} else if limit > 500 {
+		limit = 500
+	}
+
+	const cacheTTL = 15 * time.Minute
+	leaderboardCacheMu.RLock()
+	cached, ok := leaderboardCache[region]
+	leaderboardCacheMu.RUnlock()
+
+	if ok && time.Since(cached.fetchedAt) < cacheTTL && len(cached.players) > 0 {
+		n := limit
+		if n > len(cached.players) {
+			n = len(cached.players)
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"region":     region,
+			"updatedAt":  cached.updatedAt,
+			"totalCount": len(cached.players),
+			"players":    cached.players[:n],
+		})
+		return
+	}
+
+	updatedAt, rawPlayers, status, err := fetchHenrikLeaderboard(region, 500)
+	if err != nil {
+		if status == http.StatusTooManyRequests {
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "API 요청 제한(Rate Limit)에 걸렸습니다. 잠시 후 다시 시도해주세요."})
+			return
+		}
+		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+			c.JSON(status, gin.H{"error": "HenrikDev API 키가 유효하지 않습니다."})
+			return
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"error": "리더보드를 불러오지 못했습니다."})
+		return
+	}
+
+	var entries []nameHistoryEntry
+	var puuids []string
+	for _, rp := range rawPlayers {
+		if !rp.IsAnonymized && rp.PUUID != "" && rp.Name != "" {
+			entries = append(entries, nameHistoryEntry{
+				PUUID:  rp.PUUID,
+				Name:   rp.Name,
+				Tag:    rp.Tag,
+				Region: region,
+				Rank:   rp.Rank,
+				Tier:   rp.Tier,
+				RR:     rp.RR,
+			})
+			puuids = append(puuids, rp.PUUID)
+		}
+	}
+
+	var knownMap map[string][]string
+	if mongoClient != nil && len(entries) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		recordPlayerNames(ctx, entries)
+		knownMap = fetchKnownNamesMap(ctx, puuids)
+	}
+
+	players := make([]LeaderboardPlayer, 0, len(rawPlayers))
+	for _, rp := range rawPlayers {
+		curID := formatAccountRiotID(rp.Name, rp.Tag)
+		var prevNames []string
+		if !rp.IsAnonymized && rp.PUUID != "" && knownMap != nil {
+			prevNames = mergePreviousNames(curID, nil, knownMap[rp.PUUID])
+		}
+		players = append(players, LeaderboardPlayer{
+			Rank:          rp.Rank,
+			PUUID:         rp.PUUID,
+			Name:          rp.Name,
+			Tag:           rp.Tag,
+			IsAnonymized:  rp.IsAnonymized,
+			Tier:          rp.Tier,
+			RR:            rp.RR,
+			Wins:          rp.Wins,
+			PreviousNames: prevNames,
+		})
+	}
+
+	leaderboardCacheMu.Lock()
+	leaderboardCache[region] = cachedLeaderboard{
+		updatedAt: updatedAt,
+		players:   players,
+		fetchedAt: time.Now(),
+	}
+	leaderboardCacheMu.Unlock()
+
+	n := limit
+	if n > len(players) {
+		n = len(players)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"region":     region,
+		"updatedAt":  updatedAt,
+		"totalCount": len(players),
+		"players":    players[:n],
+	})
+}
+
+func snapshotLeaderboard(c *gin.Context) {
+	if !isValidCronRequest(c.Request) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	region := strings.ToLower(strings.TrimSpace(c.DefaultQuery("region", "kr")))
+	if !validLeaderboardRegions[region] {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "지원하지 않는 서버입니다."})
+		return
+	}
+
+	size, _ := strconv.Atoi(c.DefaultQuery("size", "3000"))
+	if size < 100 {
+		size = 100
+	} else if size > 5000 {
+		size = 5000
+	}
+
+	_, rawPlayers, status, err := fetchHenrikLeaderboard(region, size)
+	if err != nil {
+		if status == http.StatusTooManyRequests {
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "API 요청 제한(Rate Limit)에 걸렸습니다."})
+			return
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("리더보드 스냅샷 조회 실패: %v", err)})
+		return
+	}
+
+	entries := make([]nameHistoryEntry, 0, len(rawPlayers))
+	for _, rp := range rawPlayers {
+		if !rp.IsAnonymized && rp.PUUID != "" && rp.Name != "" {
+			entries = append(entries, nameHistoryEntry{
+				PUUID:  rp.PUUID,
+				Name:   rp.Name,
+				Tag:    rp.Tag,
+				Region: region,
+				Rank:   rp.Rank,
+				Tier:   rp.Tier,
+				RR:     rp.RR,
+			})
+		}
+	}
+
+	savedPlayers := 0
+	snapshotAt := time.Now().Unix()
+	if mongoClient != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		savedPlayers = recordPlayerNames(ctx, entries)
+		_, _ = mongoClient.Database("valorant").Collection("leaderboardSnapshots").InsertOne(ctx, bson.M{
+			"region":        region,
+			"requestedSize": size,
+			"totalFetched":  len(rawPlayers),
+			"savedPlayers":  savedPlayers,
+			"snapshotAt":    snapshotAt,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"ok":            true,
+		"region":        region,
+		"requestedSize": size,
+		"totalFetched":  len(rawPlayers),
+		"savedPlayers":  savedPlayers,
+		"dbConnected":   mongoClient != nil,
+		"snapshotAt":    snapshotAt,
+	})
 }

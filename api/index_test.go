@@ -116,3 +116,39 @@ func TestHandler_RateLimit(t *testing.T) {
 		t.Fatalf("expected /api/ping to bypass rate limit with 200, got %d", pingW.Code)
 	}
 }
+
+func TestMergePreviousNames(t *testing.T) {
+	got := mergePreviousNames("Current#KR1", []string{"OldOne#KR1", "current#kr1"}, []string{"OldTwo#KR1", "OldOne#KR1", "비공개 유저", ""})
+	if len(got) != 2 || got[0] != "OldOne#KR1" || got[1] != "OldTwo#KR1" {
+		t.Fatalf("unexpected previous names: %v", got)
+	}
+}
+
+func TestLeaderboard_InvalidRegionReturns400(t *testing.T) {
+	resetRateLimiterForTest()
+	req := httptest.NewRequest(http.MethodGet, "/api/leaderboard/invalidregion", nil)
+	w := httptest.NewRecorder()
+	Handler(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid leaderboard region, got %d", w.Code)
+	}
+}
+
+func TestCronSnapshot_RespectsSecret(t *testing.T) {
+	resetRateLimiterForTest()
+	t.Setenv("CRON_SECRET", "top-secret-cron")
+
+	req := httptest.NewRequest(http.MethodGet, "/api/cron/snapshot?region=kr&size=3000", nil)
+	w := httptest.NewRecorder()
+	Handler(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when CRON_SECRET missing, got %d", w.Code)
+	}
+
+	reqBad := httptest.NewRequest(http.MethodGet, "/api/cron/snapshot?region=invalid&secret=top-secret-cron", nil)
+	wBad := httptest.NewRecorder()
+	Handler(wBad, reqBad)
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid region after valid secret, got %d", wBad.Code)
+	}
+}

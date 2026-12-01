@@ -254,3 +254,40 @@ func TestAnalyzeMatches_DetectsRepeatedEnemyWinsAsAbusing(t *testing.T) {
 		t.Fatalf("expected 3 enemy wins and high suspicion, got %+v", p)
 	}
 }
+
+func TestAnalyzeMatches_TracksPreviousNamesAndGapMinutes(t *testing.T) {
+	target := "target-puuid"
+	other := "other-puuid"
+
+	matches := []map[string]interface{}{
+		makeV3Match("g1", "Competitive", "Ascent", 1700000000, false, 9, 13, []map[string]interface{}{
+			v3Player(target, "TargetOld", "OLD1", "Blue", "pt1", "Jett", 20, "Ascendant 2", 18, 16, 4, 4400),
+			v3Player(other, "OtherOld", "TAG1", "Red", "po1", "Reyna", 21, "Ascendant 3", 25, 14, 3, 5500),
+		}),
+		makeV3Match("g2", "Competitive", "Bind", 1700002100, false, 7, 13, []map[string]interface{}{
+			v3Player(target, "TargetNew", "NEW1", "Blue", "pt2", "Jett", 20, "Ascendant 2", 15, 17, 2, 3900),
+			v3Player(other, "OtherNew", "TAG2", "Red", "po2", "Reyna", 21, "Ascendant 3", 24, 13, 4, 5200),
+		}),
+	}
+
+	res := AnalyzeMatches(matches, target, "competitive")
+	if len(res.TargetPreviousNames) != 1 || res.TargetPreviousNames[0] != "TargetOld#OLD1" {
+		t.Fatalf("expected TargetPreviousNames=[TargetOld#OLD1], got %v", res.TargetPreviousNames)
+	}
+	if len(res.Players) != 1 {
+		t.Fatalf("expected 1 player, got %d", len(res.Players))
+	}
+	p := res.Players[0]
+	if p.Name != "OtherNew#TAG2" {
+		t.Fatalf("expected latest name OtherNew#TAG2, got %s", p.Name)
+	}
+	if len(p.PreviousNames) != 1 || p.PreviousNames[0] != "OtherOld#TAG1" {
+		t.Fatalf("expected PreviousNames=[OtherOld#TAG1], got %v", p.PreviousNames)
+	}
+	if len(p.Encounters) != 2 || p.Encounters[0].GapMinutes == nil || *p.Encounters[0].GapMinutes != 5 {
+		t.Fatalf("expected newest encounter GapMinutes=5, got %+v", p.Encounters[0].GapMinutes)
+	}
+	if p.Encounters[0].TargetPartyID != "pt2" || p.Encounters[0].TheirPartyID != "po2" {
+		t.Fatalf("expected party IDs preserved, got %s / %s", p.Encounters[0].TargetPartyID, p.Encounters[0].TheirPartyID)
+	}
+}

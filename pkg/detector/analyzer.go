@@ -62,24 +62,29 @@ type MatchSummary struct {
 
 // PlayerEncounter describes a specific match where the target player met another player.
 type PlayerEncounter struct {
-	MatchID      string  `json:"matchId"`
-	Map          string  `json:"map"`
-	Mode         string  `json:"mode"`
-	GameStart    int64   `json:"gameStart"`
-	RoundsWon    int     `json:"roundsWon"`
-	RoundsLost   int     `json:"roundsLost"`
-	TargetResult string  `json:"targetResult"`
-	Relation     string  `json:"relation"` // "아군" or "적군"
-	SameParty    bool    `json:"sameParty"`
-	TheirAgent   string  `json:"theirAgent"`
-	TheirAgentID string  `json:"theirAgentId,omitempty"`
-	TheirTier    string  `json:"theirTier"`
-	TheirKills   int     `json:"theirKills"`
-	TheirDeaths  int     `json:"theirDeaths"`
-	TheirAssists int     `json:"theirAssists"`
-	TheirACS     float64 `json:"theirAcs"`
-	TargetAgent  string  `json:"targetAgent"`
-	TargetKDA    string  `json:"targetKda"`
+	MatchID       string  `json:"matchId"`
+	Map           string  `json:"map"`
+	Mode          string  `json:"mode"`
+	GameStart     int64   `json:"gameStart"`
+	GameLength    int64   `json:"gameLength"`
+	RoundsWon     int     `json:"roundsWon"`
+	RoundsLost    int     `json:"roundsLost"`
+	TargetResult  string  `json:"targetResult"`
+	Relation      string  `json:"relation"` // "아군" or "적군"
+	SameParty     bool    `json:"sameParty"`
+	TargetPartyID string  `json:"targetPartyId,omitempty"`
+	TheirPartyID  string  `json:"theirPartyId,omitempty"`
+	TheirAgent    string  `json:"theirAgent"`
+	TheirAgentID  string  `json:"theirAgentId,omitempty"`
+	TheirTier     string  `json:"theirTier"`
+	TheirKills    int     `json:"theirKills"`
+	TheirDeaths   int     `json:"theirDeaths"`
+	TheirAssists  int     `json:"theirAssists"`
+	TheirACS      float64 `json:"theirAcs"`
+	TheirDamage   int     `json:"theirDamage"`
+	TargetAgent   string  `json:"targetAgent"`
+	TargetKDA     string  `json:"targetKda"`
+	GapMinutes    *int    `json:"gapMinutes,omitempty"`
 }
 
 // PlayerStat aggregates all encounters with a specific player across analyzed matches.
@@ -88,6 +93,7 @@ type PlayerStat struct {
 	Name              string            `json:"name"`
 	GameName          string            `json:"gameName"`
 	TagLine           string            `json:"tagLine"`
+	PreviousNames     []string          `json:"previousNames,omitempty"`
 	LatestTier        string            `json:"latestTier"`
 	Met               int               `json:"met"`
 	SoloMet           int               `json:"soloMet"`
@@ -135,13 +141,14 @@ type OverallSummary struct {
 
 // AnalysisResult is the complete payload returned by AnalyzeMatches.
 type AnalysisResult struct {
-	MatchesCount    int            `json:"matchesCount"`
-	ModeFilter      string         `json:"modeFilter"`
-	AbusingDetected bool           `json:"abusingDetected"`
-	Summary         OverallSummary `json:"summary"`
-	Details         []string       `json:"details"`
-	Players         []PlayerStat   `json:"players"`
-	History         []MatchSummary `json:"history"`
+	MatchesCount        int            `json:"matchesCount"`
+	ModeFilter          string         `json:"modeFilter"`
+	AbusingDetected     bool           `json:"abusingDetected"`
+	TargetPreviousNames []string       `json:"targetPreviousNames,omitempty"`
+	Summary             OverallSummary `json:"summary"`
+	Details             []string       `json:"details"`
+	Players             []PlayerStat   `json:"players"`
+	History             []MatchSummary `json:"history"`
 }
 
 // ParsedMatch is a version-agnostic representation of a HenrikDev v3 or v4 match document.
@@ -477,6 +484,9 @@ func AnalyzeMatches(rawMatches []map[string]interface{}, targetPUUID string, mod
 	})
 
 	statsMap := make(map[string]*PlayerStat)
+	playerNamesSeen := make(map[string][]string)
+	var targetLatestName string
+	var targetNamesSeen []string
 	histories := make([]MatchSummary, 0, len(parsedList))
 
 	var totalWins, totalLosses, totalDraws int
@@ -494,6 +504,13 @@ func AnalyzeMatches(rawMatches []map[string]interface{}, targetPUUID string, mod
 		}
 		if targetPlayer == nil {
 			continue
+		}
+
+		if tFull := formatRiotID(targetPlayer.Name, targetPlayer.Tag); tFull != "비공개 유저" {
+			if targetLatestName == "" {
+				targetLatestName = tFull
+			}
+			targetNamesSeen = append(targetNamesSeen, tFull)
 		}
 
 		teamKey := strings.ToLower(targetPlayer.Team)
@@ -583,6 +600,10 @@ func AnalyzeMatches(rawMatches []map[string]interface{}, targetPUUID string, mod
 				ps.TagLine = p.Tag
 			}
 
+			if fullName != "비공개 유저" {
+				playerNamesSeen[p.PUUID] = append(playerNamesSeen[p.PUUID], fullName)
+			}
+
 			ps.Met++
 			if sameParty {
 				ps.SamePartyCount++
@@ -628,24 +649,28 @@ func AnalyzeMatches(rawMatches []map[string]interface{}, targetPUUID string, mod
 			}
 
 			ps.Encounters = append(ps.Encounters, PlayerEncounter{
-				MatchID:      pm.MatchID,
-				Map:          pm.Map,
-				Mode:         pm.Mode,
-				GameStart:    pm.GameStart,
-				RoundsWon:    roundsWon,
-				RoundsLost:   roundsLost,
-				TargetResult: resultStr,
-				Relation:     relation,
-				SameParty:    sameParty,
-				TheirAgent:   p.Agent,
-				TheirAgentID: p.AgentID,
-				TheirTier:    p.TierName,
-				TheirKills:   p.Kills,
-				TheirDeaths:  p.Deaths,
-				TheirAssists: p.Assists,
-				TheirACS:     round1(pACS),
-				TargetAgent:  targetPlayer.Agent,
-				TargetKDA:    fmt.Sprintf("%d/%d/%d", targetPlayer.Kills, targetPlayer.Deaths, targetPlayer.Assists),
+				MatchID:       pm.MatchID,
+				Map:           pm.Map,
+				Mode:          pm.Mode,
+				GameStart:     pm.GameStart,
+				GameLength:    pm.GameLength,
+				RoundsWon:     roundsWon,
+				RoundsLost:    roundsLost,
+				TargetResult:  resultStr,
+				Relation:      relation,
+				SameParty:     sameParty,
+				TargetPartyID: targetPlayer.PartyID,
+				TheirPartyID:  p.PartyID,
+				TheirAgent:    p.Agent,
+				TheirAgentID:  p.AgentID,
+				TheirTier:     p.TierName,
+				TheirKills:    p.Kills,
+				TheirDeaths:   p.Deaths,
+				TheirAssists:  p.Assists,
+				TheirACS:      round1(pACS),
+				TheirDamage:   p.Damage,
+				TargetAgent:   targetPlayer.Agent,
+				TargetKDA:     fmt.Sprintf("%d/%d/%d", targetPlayer.Kills, targetPlayer.Deaths, targetPlayer.Assists),
 			})
 		}
 
@@ -699,6 +724,8 @@ func AnalyzeMatches(rawMatches []map[string]interface{}, targetPUUID string, mod
 			ps.ACSAsEnemy = round1(ps.ACSAsEnemy / float64(ps.AsEnemy))
 		}
 
+		computeEncounterGaps(ps.Encounters)
+		ps.PreviousNames = CollectPreviousNames(ps.Name, playerNamesSeen[ps.PUUID])
 		ps.QuickRequeueCount = countQuickRequeues(ps.Encounters)
 		evaluateSuspicion(ps)
 
@@ -771,9 +798,10 @@ func AnalyzeMatches(rawMatches []map[string]interface{}, targetPUUID string, mod
 	}
 
 	return AnalysisResult{
-		MatchesCount:    totalMatches,
-		ModeFilter:      modeFilter,
-		AbusingDetected: len(findings) > 0,
+		MatchesCount:        totalMatches,
+		ModeFilter:          modeFilter,
+		AbusingDetected:     len(findings) > 0,
+		TargetPreviousNames: CollectPreviousNames(targetLatestName, targetNamesSeen),
 		Summary: OverallSummary{
 			TotalMatches:       totalMatches,
 			Wins:               totalWins,
@@ -791,6 +819,57 @@ func AnalyzeMatches(rawMatches []map[string]interface{}, targetPUUID string, mod
 		Details: findings,
 		Players: players,
 		History: histories,
+	}
+}
+
+// CollectPreviousNames returns distinct historical names excluding the current name and private placeholder.
+func CollectPreviousNames(currentName string, seen []string) []string {
+	if len(seen) == 0 {
+		return nil
+	}
+	var out []string
+	dedup := make(map[string]struct{}, len(seen))
+	curLower := strings.ToLower(strings.TrimSpace(currentName))
+	for _, raw := range seen {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed == "비공개 유저" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if lower == curLower {
+			continue
+		}
+		if _, ok := dedup[lower]; ok {
+			continue
+		}
+		dedup[lower] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func computeEncounterGaps(encounters []PlayerEncounter) {
+	if len(encounters) < 2 {
+		return
+	}
+	// encounters are sorted newest-first: encounters[i] happened after encounters[i+1].
+	for i := 0; i < len(encounters)-1; i++ {
+		curStart := encounters[i].GameStart
+		prevStart := encounters[i+1].GameStart
+		if curStart <= 0 || prevStart <= 0 {
+			continue
+		}
+		var diffSec int64
+		if encounters[i+1].GameLength > 0 {
+			prevEnd := prevStart + encounters[i+1].GameLength
+			diffSec = curStart - prevEnd
+		} else {
+			diffSec = curStart - prevStart
+		}
+		if diffSec >= 0 && diffSec <= 180*60 {
+			mins := int(diffSec / 60)
+			encounters[i].GapMinutes = &mins
+		}
 	}
 }
 
@@ -836,7 +915,7 @@ func evaluateSuspicion(ps *PlayerStat) {
 			reasons = append(reasons, fmt.Sprintf("적군 %d전 중 %d패 (패배율 %.0f%%)", ps.AsEnemy, ps.EnemyLost, lossRate*100))
 		} else if winRate >= 0.75 {
 			score += 55
-			reasons = append(reasons, fmt.Sprintf("적군 %d전 중 %d승 (승률 %.0f%% · 밀어주기 의심)", ps.AsEnemy, ps.EnemyWon, winRate*100))
+			reasons = append(reasons, fmt.Sprintf("적군 %d전 중 %d승 (승률 %.0f%% · 편향 높음)", ps.AsEnemy, ps.EnemyWon, winRate*100))
 		} else if winRate >= 0.60 {
 			score += 30
 			reasons = append(reasons, fmt.Sprintf("적군 %d전 중 %d승 (승률 %.0f%%)", ps.AsEnemy, ps.EnemyWon, winRate*100))
@@ -847,7 +926,7 @@ func evaluateSuspicion(ps *PlayerStat) {
 			reasons = append(reasons, "적군 연속 매칭 2전 2패")
 		} else if ps.EnemyWon == 2 {
 			score += 35
-			reasons = append(reasons, "적군 연속 매칭 2전 2승 (밀어주기 의심)")
+			reasons = append(reasons, "적군 연속 매칭 2전 2승 (편향 높음)")
 		}
 	}
 
