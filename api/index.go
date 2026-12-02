@@ -17,7 +17,6 @@ import (
 	"github.com/YunjaePark1204/valorant-abusing-detector-backend/pkg/detector"
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
@@ -194,7 +193,7 @@ func init() {
 	}
 
 	henrikAPIKey = os.Getenv("HENRIK_API_KEY")
-	httpClient = &http.Client{Timeout: 6 * time.Second}
+	httpClient = &http.Client{Timeout: 10 * time.Second}
 	snapshotHTTPClient = &http.Client{Timeout: 12 * time.Second}
 
 	gin.SetMode(gin.ReleaseMode)
@@ -521,11 +520,15 @@ func getMatches(c *gin.Context) {
 
 	var newMatches []map[string]interface{}
 	rateLimited := false
+	fetchFailed := false
 	lastPageCount := 0
 
 	for i, r := range results {
 		if r.status == http.StatusTooManyRequests {
 			rateLimited = true
+			fetchFailed = true
+		} else if r.err != nil {
+			fetchFailed = true
 		}
 		if r.err == nil && len(r.matches) > 0 {
 			newMatches = append(newMatches, r.matches...)
@@ -549,8 +552,12 @@ func getMatches(c *gin.Context) {
 		if m, status, err := fetchHenrikPage(v3URL); err == nil {
 			newMatches = append(newMatches, m...)
 			lastPageCount = len(m)
+			fetchFailed = false
 		} else if status == http.StatusTooManyRequests {
 			rateLimited = true
+			fetchFailed = true
+		} else {
+			fetchFailed = true
 		}
 	}
 
@@ -571,10 +578,7 @@ func getMatches(c *gin.Context) {
 				if matchID == "" {
 					continue
 				}
-				doc := make(bson.M, len(m)+3)
-				for k, v := range m {
-					doc[k] = v
-				}
+				doc := stripHeavyMatchFields(m)
 				doc["_mode_id"] = modeID
 				doc["_game_start"] = gameStart
 				doc["_puuids"] = puuids
@@ -643,6 +647,8 @@ func getMatches(c *gin.Context) {
 		cancel()
 	}
 
+	nextStart, hasMore := computePaginationState(start, pages, pageSize, lastPageCount, len(newMatches), analysis.MatchesCount, fetchFailed)
+
 	warning := ""
 	if rateLimited {
 		if analysis.MatchesCount > 0 {
@@ -650,6 +656,12 @@ func getMatches(c *gin.Context) {
 		} else {
 			c.JSON(http.StatusTooManyRequests, gin.H{"error": "API 요청 제한(Rate Limit)에 걸렸습니다. 잠시 후 다시 시도해주세요."})
 			return
+		}
+	} else if fetchFailed {
+		if len(newMatches) == 0 {
+			warning = "외부 전적 서버 응답이 지연되어 추가 매치를 불러오지 못했습니다. 잠시 후 '이전 전적 더 불러오기'를 다시 눌러주세요."
+		} else {
+			warning = "일부 페이지 응답 지연으로 모든 매치를 가져오지 못했습니다. 아래 버튼으로 이어서 불러올 수 있습니다."
 		}
 	}
 
@@ -665,11 +677,39 @@ func getMatches(c *gin.Context) {
 		"fromCache":           false,
 		"lastSyncedAt":        syncedAt,
 		"fetchedNewCount":     len(newMatches),
-		"nextStart":           start + pages*pageSize,
-		"hasMore":             lastPageCount >= pageSize || len(newMatches) >= pages*pageSize,
+		"nextStart":           nextStart,
+		"hasMore":             hasMore,
 		"rateLimited":         rateLimited,
 		"warning":             warning,
 	})
+}
+
+func stripHeavyMatchFields(m map[string]interface{}) bson.M {
+	doc := make(bson.M, len(m)+3)
+	for k, v := range m {
+		switch k {
+		case "rounds", "kills", "observers", "coaches":
+			continue
+		default:
+			doc[k] = v
+		}
+	}
+	return doc
+}
+
+func computePaginationState(start, pages, pageSize, lastPageCount, fetchedCount, totalAnalyzed int, fetchFailed bool) (int, bool) {
+	if fetchFailed {
+		if fetchedCount == 0 {
+			return start, true
+		}
+		return start + fetchedCount, true
+	}
+	hasMore := lastPageCount >= pageSize || fetchedCount >= pages*pageSize
+	nextStart := start + pages*pageSize
+	if start == 0 && totalAnalyzed > nextStart {
+		nextStart = totalAnalyzed
+	}
+	return nextStart, hasMore
 }
 
 type pageResult struct {
@@ -783,6 +823,12 @@ func ensureMongoIndexes(client *mongo.Client) {
 				},
 			},
 			{
+				Keys: bson.D{
+					{Key: "_puuids", Value: 1},
+					{Key: "_game_start", Value: -1},
+				},
+			},
+			{
 				Keys:    bson.D{{Key: "metadata.match_id", Value: 1}},
 				Options: options.Index().SetSparse(true),
 			},
@@ -851,42 +897,26 @@ func queryDBMatches(ctx context.Context, puuid, mode string, limit int) []map[st
 	}
 	col := mongoClient.Database("valorant").Collection("matches")
 
-	queryFilter := bson.M{
-		"$or": []bson.M{
-			{"_puuids": puuid},
-			{"players.all_players.puuid": puuid},
-			{"players.puuid": puuid},
-		},
-	}
+	queryFilter := bson.M{"_puuids": puuid}
 	if mode != "all" {
-		queryFilter = bson.M{
-			"$and": []bson.M{
-				queryFilter,
-				{
-					"$or": []bson.M{
-						{"_mode_id": mode},
-						{"metadata.mode_id": mode},
-						{"metadata.queue.id": mode},
-						{"metadata.mode": primitive.Regex{Pattern: "^" + mode + "$", Options: "i"}},
-					},
-				},
-			},
-		}
+		queryFilter["_mode_id"] = mode
 	}
 
 	findOpts := options.Find().
-		SetSort(bson.D{{Key: "_game_start", Value: -1}, {Key: "metadata.game_start", Value: -1}}).
+		SetSort(bson.D{{Key: "_game_start", Value: -1}}).
 		SetLimit(int64(limit)).
-		SetProjection(bson.M{"rounds": 0, "kills": 0})
+		SetProjection(bson.M{"rounds": 0, "kills": 0, "observers": 0, "coaches": 0})
 
 	cursor, err := col.Find(ctx, queryFilter, findOpts)
 	if err != nil {
+		log.Printf("queryDBMatches error: %v", err)
 		return nil
 	}
 	defer cursor.Close(ctx)
 
 	var dbMatches []map[string]interface{}
 	if err := cursor.All(ctx, &dbMatches); err != nil {
+		log.Printf("queryDBMatches decode error: %v", err)
 		return nil
 	}
 	return dbMatches

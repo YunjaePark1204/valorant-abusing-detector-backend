@@ -184,3 +184,54 @@ func TestVercelCronScheduleRegionsValid(t *testing.T) {
 		}
 	}
 }
+
+func TestStripHeavyMatchFields(t *testing.T) {
+	raw := map[string]interface{}{
+		"metadata":  map[string]interface{}{"match_id": "m-1"},
+		"teams":     map[string]interface{}{"red": map[string]interface{}{"won": true}},
+		"players":   []interface{}{map[string]interface{}{"puuid": "p-1"}},
+		"rounds":    []interface{}{"huge-round-data"},
+		"kills":     []interface{}{"huge-kill-events"},
+		"observers": []interface{}{"obs-1"},
+		"coaches":   []interface{}{"coach-1"},
+	}
+
+	stripped := stripHeavyMatchFields(raw)
+
+	for _, removed := range []string{"rounds", "kills", "observers", "coaches"} {
+		if _, exists := stripped[removed]; exists {
+			t.Fatalf("expected heavy field %q to be stripped", removed)
+		}
+	}
+	for _, kept := range []string{"metadata", "teams", "players"} {
+		if _, exists := stripped[kept]; !exists {
+			t.Fatalf("expected core field %q to be preserved", kept)
+		}
+	}
+}
+
+func TestComputePaginationState(t *testing.T) {
+	// (a) fetchFailed=true, fetchedCount=0 keeps hasMore=true and preserves start
+	nextStart, hasMore := computePaginationState(40, 2, 10, 0, 0, 40, true)
+	if !hasMore || nextStart != 40 {
+		t.Fatalf("case (a) expected nextStart=40, hasMore=true; got nextStart=%d, hasMore=%v", nextStart, hasMore)
+	}
+
+	// (b) fetchFailed=true, fetchedCount=10 keeps hasMore=true and advances by fetchedCount
+	nextStart, hasMore = computePaginationState(40, 2, 10, 0, 10, 50, true)
+	if !hasMore || nextStart != 50 {
+		t.Fatalf("case (b) expected nextStart=50, hasMore=true; got nextStart=%d, hasMore=%v", nextStart, hasMore)
+	}
+
+	// (c) fetchFailed=false, lastPageCount=10, start=0, totalAnalyzed=38 -> hasMore=true, nextStart=38
+	nextStart, hasMore = computePaginationState(0, 2, 10, 10, 20, 38, false)
+	if !hasMore || nextStart != 38 {
+		t.Fatalf("case (c) expected nextStart=38, hasMore=true; got nextStart=%d, hasMore=%v", nextStart, hasMore)
+	}
+
+	// (d) fetchFailed=false, lastPageCount=4, fetchedCount=14 -> hasMore=false
+	nextStart, hasMore = computePaginationState(20, 2, 10, 4, 14, 34, false)
+	if hasMore || nextStart != 40 {
+		t.Fatalf("case (d) expected nextStart=40, hasMore=false; got nextStart=%d, hasMore=%v", nextStart, hasMore)
+	}
+}
