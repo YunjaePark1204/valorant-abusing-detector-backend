@@ -39,6 +39,8 @@ var (
 	rateLimitMu sync.Mutex
 	ipRateMap   = make(map[string]*ipRateWindow)
 
+	indexesOnce sync.Once
+
 	validLeaderboardRegions = map[string]bool{
 		"kr":    true,
 		"ap":    true,
@@ -182,6 +184,7 @@ func init() {
 		if client, err := mongo.Connect(ctx, clientOptions); err == nil {
 			if pingErr := client.Ping(ctx, nil); pingErr == nil {
 				mongoClient = client
+				go ensureMongoIndexes(mongoClient)
 			} else {
 				log.Printf("MongoDB ping error: %v", pingErr)
 			}
@@ -457,6 +460,41 @@ func getMatches(c *gin.Context) {
 	}
 
 	const pageSize = 10
+	refresh := strings.EqualFold(c.DefaultQuery("refresh", "false"), "true")
+
+	var syncedAt int64
+	if mongoClient != nil && start == 0 && !refresh {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		syncedAt = getPlayerSyncTime(ctx, puuid, mode)
+		if syncedAt > 0 {
+			dbMatches := queryDBMatches(ctx, puuid, mode, limit)
+			if len(dbMatches) > 0 {
+				analysis := detector.AnalyzeMatches(dbMatches, puuid, mode)
+				enrichAnalysisWithNameHistory(ctx, puuid, &analysis)
+				cancel()
+
+				c.JSON(http.StatusOK, gin.H{
+					"matchesCount":        analysis.MatchesCount,
+					"modeFilter":          analysis.ModeFilter,
+					"abusingDetected":     analysis.AbusingDetected,
+					"targetPreviousNames": analysis.TargetPreviousNames,
+					"summary":             analysis.Summary,
+					"details":             analysis.Details,
+					"players":             analysis.Players,
+					"history":             analysis.History,
+					"fromCache":           true,
+					"lastSyncedAt":        syncedAt,
+					"fetchedNewCount":     0,
+					"nextStart":           len(dbMatches),
+					"hasMore":             true,
+					"rateLimited":         false,
+					"warning":             "",
+				})
+				return
+			}
+		}
+		cancel()
+	}
 
 	// If DB is not connected and memory cache has no prior matches for this player on a paginated load,
 	// backfill earlier pages [0..start) so all matches are analyzed together.
@@ -577,40 +615,16 @@ func getMatches(c *gin.Context) {
 			}
 		}
 
-		queryFilter := bson.M{
-			"$or": []bson.M{
-				{"_puuids": puuid},
-				{"players.all_players.puuid": puuid},
-				{"players.puuid": puuid},
-			},
+		dbMatches := queryDBMatches(ctx, puuid, mode, limit)
+		if len(dbMatches) > 0 {
+			finalMatches = mergeUniqueMatches(dbMatches, getCachedMatches(puuid))
 		}
-		if mode != "all" {
-			queryFilter = bson.M{
-				"$and": []bson.M{
-					queryFilter,
-					{
-						"$or": []bson.M{
-							{"_mode_id": mode},
-							{"metadata.mode_id": mode},
-							{"metadata.queue.id": mode},
-							{"metadata.mode": primitive.Regex{Pattern: "^" + mode + "$", Options: "i"}},
-						},
-					},
-				},
-			}
-		}
-
-		findOpts := options.Find().
-			SetSort(bson.D{{Key: "_game_start", Value: -1}, {Key: "metadata.game_start", Value: -1}}).
-			SetLimit(int64(limit)).
-			SetProjection(bson.M{"rounds": 0, "kills": 0})
-
-		cursor, err := col.Find(ctx, queryFilter, findOpts)
-		if err == nil {
-			var dbMatches []map[string]interface{}
-			if err = cursor.All(ctx, &dbMatches); err == nil && len(dbMatches) > 0 {
-				finalMatches = mergeUniqueMatches(dbMatches, getCachedMatches(puuid))
-			}
+		if start == 0 && !rateLimited && len(newMatches) > 0 {
+			now := time.Now().Unix()
+			setPlayerSyncTime(ctx, puuid, mode, now)
+			syncedAt = now
+		} else if syncedAt == 0 {
+			syncedAt = getPlayerSyncTime(ctx, puuid, mode)
 		}
 	}
 
@@ -625,35 +639,8 @@ func getMatches(c *gin.Context) {
 
 	if mongoClient != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-
-		allPUUIDs := make([]string, 0, len(analysis.Players)+1)
-		allPUUIDs = append(allPUUIDs, puuid)
-		for _, p := range analysis.Players {
-			if p.PUUID != "" {
-				allPUUIDs = append(allPUUIDs, p.PUUID)
-			}
-		}
-		knownMap := fetchKnownNamesMap(ctx, allPUUIDs)
-		if len(knownMap) > 0 {
-			targetCurrent := ""
-			if len(analysis.History) > 0 {
-				for _, part := range analysis.History[0].Participants {
-					if part.IsTarget {
-						targetCurrent = part.FullName
-						break
-					}
-				}
-			}
-			analysis.TargetPreviousNames = mergePreviousNames(targetCurrent, analysis.TargetPreviousNames, knownMap[puuid])
-			for i := range analysis.Players {
-				analysis.Players[i].PreviousNames = mergePreviousNames(
-					analysis.Players[i].Name,
-					analysis.Players[i].PreviousNames,
-					knownMap[analysis.Players[i].PUUID],
-				)
-			}
-		}
+		enrichAnalysisWithNameHistory(ctx, puuid, &analysis)
+		cancel()
 	}
 
 	warning := ""
@@ -675,6 +662,8 @@ func getMatches(c *gin.Context) {
 		"details":             analysis.Details,
 		"players":             analysis.Players,
 		"history":             analysis.History,
+		"fromCache":           false,
+		"lastSyncedAt":        syncedAt,
 		"fetchedNewCount":     len(newMatches),
 		"nextStart":           start + pages*pageSize,
 		"hasMore":             lastPageCount >= pageSize || len(newMatches) >= pages*pageSize,
@@ -773,6 +762,168 @@ func mergeUniqueMatches(primary, extra []map[string]interface{}) []map[string]in
 		merged = append(merged, m)
 	}
 	return merged
+}
+
+func ensureMongoIndexes(client *mongo.Client) {
+	if client == nil {
+		return
+	}
+	indexesOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		db := client.Database("valorant")
+
+		if _, err := db.Collection("matches").Indexes().CreateMany(ctx, []mongo.IndexModel{
+			{
+				Keys: bson.D{
+					{Key: "_puuids", Value: 1},
+					{Key: "_mode_id", Value: 1},
+					{Key: "_game_start", Value: -1},
+				},
+			},
+			{
+				Keys:    bson.D{{Key: "metadata.match_id", Value: 1}},
+				Options: options.Index().SetSparse(true),
+			},
+			{
+				Keys:    bson.D{{Key: "metadata.matchid", Value: 1}},
+				Options: options.Index().SetSparse(true),
+			},
+		}); err != nil {
+			log.Printf("matches index error: %v", err)
+		}
+
+		if _, err := db.Collection("playerAccounts").Indexes().CreateMany(ctx, []mongo.IndexModel{
+			{Keys: bson.D{{Key: "puuid", Value: 1}}},
+			{Keys: bson.D{{Key: "nameLower", Value: 1}, {Key: "tagLower", Value: 1}}},
+		}); err != nil {
+			log.Printf("playerAccounts index error: %v", err)
+		}
+
+		if _, err := db.Collection("playerNameHistory").Indexes().CreateOne(ctx, mongo.IndexModel{
+			Keys:    bson.D{{Key: "puuid", Value: 1}},
+			Options: options.Index().SetUnique(true),
+		}); err != nil {
+			log.Printf("playerNameHistory index error: %v", err)
+		}
+
+		if _, err := db.Collection("playerSyncState").Indexes().CreateOne(ctx, mongo.IndexModel{
+			Keys:    bson.D{{Key: "puuid", Value: 1}, {Key: "mode", Value: 1}},
+			Options: options.Index().SetUnique(true),
+		}); err != nil {
+			log.Printf("playerSyncState index error: %v", err)
+		}
+	})
+}
+
+func getPlayerSyncTime(ctx context.Context, puuid, mode string) int64 {
+	if mongoClient == nil || puuid == "" {
+		return 0
+	}
+	var doc struct {
+		SyncedAt int64 `bson:"syncedAt"`
+	}
+	err := mongoClient.Database("valorant").Collection("playerSyncState").
+		FindOne(ctx, bson.M{"puuid": puuid, "mode": mode}).
+		Decode(&doc)
+	if err != nil {
+		return 0
+	}
+	return doc.SyncedAt
+}
+
+func setPlayerSyncTime(ctx context.Context, puuid, mode string, ts int64) {
+	if mongoClient == nil || puuid == "" {
+		return
+	}
+	_, _ = mongoClient.Database("valorant").Collection("playerSyncState").UpdateOne(
+		ctx,
+		bson.M{"puuid": puuid, "mode": mode},
+		bson.M{"$set": bson.M{"puuid": puuid, "mode": mode, "syncedAt": ts}},
+		options.Update().SetUpsert(true),
+	)
+}
+
+func queryDBMatches(ctx context.Context, puuid, mode string, limit int) []map[string]interface{} {
+	if mongoClient == nil || puuid == "" {
+		return nil
+	}
+	col := mongoClient.Database("valorant").Collection("matches")
+
+	queryFilter := bson.M{
+		"$or": []bson.M{
+			{"_puuids": puuid},
+			{"players.all_players.puuid": puuid},
+			{"players.puuid": puuid},
+		},
+	}
+	if mode != "all" {
+		queryFilter = bson.M{
+			"$and": []bson.M{
+				queryFilter,
+				{
+					"$or": []bson.M{
+						{"_mode_id": mode},
+						{"metadata.mode_id": mode},
+						{"metadata.queue.id": mode},
+						{"metadata.mode": primitive.Regex{Pattern: "^" + mode + "$", Options: "i"}},
+					},
+				},
+			},
+		}
+	}
+
+	findOpts := options.Find().
+		SetSort(bson.D{{Key: "_game_start", Value: -1}, {Key: "metadata.game_start", Value: -1}}).
+		SetLimit(int64(limit)).
+		SetProjection(bson.M{"rounds": 0, "kills": 0})
+
+	cursor, err := col.Find(ctx, queryFilter, findOpts)
+	if err != nil {
+		return nil
+	}
+	defer cursor.Close(ctx)
+
+	var dbMatches []map[string]interface{}
+	if err := cursor.All(ctx, &dbMatches); err != nil {
+		return nil
+	}
+	return dbMatches
+}
+
+func enrichAnalysisWithNameHistory(ctx context.Context, puuid string, analysis *detector.AnalysisResult) {
+	if mongoClient == nil || analysis == nil {
+		return
+	}
+	allPUUIDs := make([]string, 0, len(analysis.Players)+1)
+	allPUUIDs = append(allPUUIDs, puuid)
+	for _, p := range analysis.Players {
+		if p.PUUID != "" {
+			allPUUIDs = append(allPUUIDs, p.PUUID)
+		}
+	}
+	knownMap := fetchKnownNamesMap(ctx, allPUUIDs)
+	if len(knownMap) == 0 {
+		return
+	}
+	targetCurrent := ""
+	if len(analysis.History) > 0 {
+		for _, part := range analysis.History[0].Participants {
+			if part.IsTarget {
+				targetCurrent = part.FullName
+				break
+			}
+		}
+	}
+	analysis.TargetPreviousNames = mergePreviousNames(targetCurrent, analysis.TargetPreviousNames, knownMap[puuid])
+	for i := range analysis.Players {
+		analysis.Players[i].PreviousNames = mergePreviousNames(
+			analysis.Players[i].Name,
+			analysis.Players[i].PreviousNames,
+			knownMap[analysis.Players[i].PUUID],
+		)
+	}
 }
 
 func isValidCronRequest(r *http.Request) bool {

@@ -3,6 +3,11 @@
     { "source": "/api/(.*)", "destination": "/api" }
   ],
   "crons": [
-    { "path": "/api/cron/snapshot?region=kr&size=3000", "schedule": "0 3 * * *" }
+    { "path": "/api/cron/snapshot?region=kr&size=3000", "schedule": "0 3 * * *" },
+    { "path": "/api/cron/snapshot?region=ap&size=3000", "schedule": "0 4 * * *" },
+    { "path": "/api/cron/snapshot?region=na&size=3000", "schedule": "0 5 * * *" },
+    { "path": "/api/cron/snapshot?region=eu&size=3000", "schedule": "0 6 * * *" },
+    { "path": "/api/cron/snapshot?region=br&size=2000", "schedule": "0 7 * * *" },
+    { "path": "/api/cron/snapshot?region=latam&size=2000", "schedule": "0 8 * * *" }
   ]
 }

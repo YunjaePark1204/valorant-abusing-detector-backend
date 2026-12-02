@@ -1,8 +1,11 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"testing"
 )
 
@@ -150,5 +153,34 @@ func TestCronSnapshot_RespectsSecret(t *testing.T) {
 	Handler(wBad, reqBad)
 	if wBad.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid region after valid secret, got %d", wBad.Code)
+	}
+}
+
+func TestVercelCronScheduleRegionsValid(t *testing.T) {
+	raw, err := os.ReadFile("../vercel.json")
+	if err != nil {
+		t.Fatalf("failed to read vercel.json: %v", err)
+	}
+	var cfg struct {
+		Crons []struct {
+			Path     string `json:"path"`
+			Schedule string `json:"schedule"`
+		} `json:"crons"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatalf("failed to parse vercel.json: %v", err)
+	}
+	if len(cfg.Crons) != 6 {
+		t.Fatalf("expected 6 cron schedules, got %d", len(cfg.Crons))
+	}
+	for _, cron := range cfg.Crons {
+		u, err := url.Parse(cron.Path)
+		if err != nil {
+			t.Fatalf("invalid cron path %q: %v", cron.Path, err)
+		}
+		region := u.Query().Get("region")
+		if !validLeaderboardRegions[region] {
+			t.Fatalf("cron path %q has invalid region %q", cron.Path, region)
+		}
 	}
 }
