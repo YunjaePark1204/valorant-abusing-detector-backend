@@ -235,3 +235,73 @@ func TestComputePaginationState(t *testing.T) {
 		t.Fatalf("case (d) expected nextStart=40, hasMore=false; got nextStart=%d, hasMore=%v", nextStart, hasMore)
 	}
 }
+
+func TestParseHenrikMMR(t *testing.T) {
+	const now int64 = 1796600000
+
+	// 1. Radiant with null leaderboard_placement
+	radiantJSON := []byte(`{
+		"data": {
+			"current": {
+				"tier": {"id": 27, "name": "Radiant"},
+				"rr": 1254,
+				"last_change": 17,
+				"elo": 3354,
+				"leaderboard_placement": null
+			},
+			"peak": {
+				"season": {"short": "e11a4"},
+				"tier": {"id": 27, "name": "Radiant"}
+			}
+		}
+	}`)
+	got, err := parseHenrikMMR(radiantJSON, now)
+	if err != nil {
+		t.Fatalf("unexpected error parsing radiant payload: %v", err)
+	}
+	if got.CurrentTier != 27 || got.CurrentTierName != "Radiant" || got.RR != 1254 || got.LastChange != 17 || got.Elo != 3354 {
+		t.Fatalf("unexpected current MMR fields: %+v", got)
+	}
+	if got.LeaderboardRank != 0 || got.PeakTier != 27 || got.PeakSeason != "e11a4" || got.UpdatedAt != now {
+		t.Fatalf("unexpected peak/meta MMR fields: %+v", got)
+	}
+
+	// 2. Immortal 3 with leaderboard_placement
+	immJSON := []byte(`{
+		"data": {
+			"current": {
+				"tier": {"id": 26, "name": "Immortal 3"},
+				"rr": 165,
+				"last_change": -19,
+				"elo": 2265,
+				"leaderboard_placement": {"rank": 773}
+			},
+			"peak": {
+				"season": {"short": "e11a6"},
+				"tier": {"id": 26, "name": "Immortal 3"}
+			}
+		}
+	}`)
+	gotImm, err := parseHenrikMMR(immJSON, now)
+	if err != nil {
+		t.Fatalf("unexpected error parsing immortal payload: %v", err)
+	}
+	if gotImm.LeaderboardRank != 773 || gotImm.LastChange != -19 {
+		t.Fatalf("expected leaderboard rank 773 and -19 change, got %+v", gotImm)
+	}
+
+	// 3. Unranked
+	unrankedJSON := []byte(`{
+		"data": {
+			"current": {"tier": {"id": 0, "name": "Unranked"}, "rr": 0},
+			"peak": {"season": {"short": ""}, "tier": {"id": 0, "name": "Unranked"}}
+		}
+	}`)
+	gotUnranked, err := parseHenrikMMR(unrankedJSON, now)
+	if err != nil {
+		t.Fatalf("unexpected error parsing unranked payload: %v", err)
+	}
+	if gotUnranked.CurrentTier != 0 || gotUnranked.RR != 0 {
+		t.Fatalf("expected unranked tier 0 / rr 0, got %+v", gotUnranked)
+	}
+}

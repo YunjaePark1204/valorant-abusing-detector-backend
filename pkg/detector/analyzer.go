@@ -133,6 +133,7 @@ type OverallSummary struct {
 	AvgKills           float64 `json:"avgKills"`
 	AvgDeaths          float64 `json:"avgDeaths"`
 	AvgAssists         float64 `json:"avgAssists"`
+	KD                 float64 `json:"kd"`
 	KDA                float64 `json:"kda"`
 	AvgACS             float64 `json:"avgAcs"`
 	RepeatPlayersCount int     `json:"repeatPlayersCount"`
@@ -778,14 +779,16 @@ func AnalyzeMatches(rawMatches []map[string]interface{}, targetPUUID string, mod
 	})
 
 	totalMatches := len(histories)
-	var avgK, avgD, avgA, kda, winRate, avgACS float64
+	var avgK, avgD, avgA, kd, kda, winRate, avgACS float64
 	if totalMatches > 0 {
 		avgK = round1(float64(totalKills) / float64(totalMatches))
 		avgD = round1(float64(totalDeaths) / float64(totalMatches))
 		avgA = round1(float64(totalAssists) / float64(totalMatches))
 		if totalDeaths == 0 {
+			kd = float64(totalKills)
 			kda = float64(totalKills + totalAssists)
 		} else {
+			kd = math.Round((float64(totalKills)/float64(totalDeaths))*100) / 100
 			kda = math.Round((float64(totalKills+totalAssists)/float64(totalDeaths))*100) / 100
 		}
 		decided := totalWins + totalLosses
@@ -811,6 +814,7 @@ func AnalyzeMatches(rawMatches []map[string]interface{}, targetPUUID string, mod
 			AvgKills:           avgK,
 			AvgDeaths:          avgD,
 			AvgAssists:         avgA,
+			KD:                 kd,
 			KDA:                kda,
 			AvgACS:             avgACS,
 			RepeatPlayersCount: repeatCount,

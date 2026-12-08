@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -35,6 +36,9 @@ var (
 	leaderboardCacheMu sync.RWMutex
 	leaderboardCache   = make(map[string]cachedLeaderboard)
 
+	mmrCacheMu sync.RWMutex
+	mmrCache   = make(map[string]cachedMMR)
+
 	rateLimitMu sync.Mutex
 	ipRateMap   = make(map[string]*ipRateWindow)
 
@@ -53,6 +57,24 @@ var (
 type cachedLeaderboard struct {
 	updatedAt string
 	players   []LeaderboardPlayer
+	fetchedAt time.Time
+}
+
+type PlayerMMR struct {
+	CurrentTier     int    `json:"currentTier" bson:"currentTier"`
+	CurrentTierName string `json:"currentTierName" bson:"currentTierName"`
+	RR              int    `json:"rr" bson:"rr"`
+	LastChange      int    `json:"lastChange" bson:"lastChange"`
+	Elo             int    `json:"elo" bson:"elo"`
+	LeaderboardRank int    `json:"leaderboardRank,omitempty" bson:"leaderboardRank,omitempty"`
+	PeakTier        int    `json:"peakTier,omitempty" bson:"peakTier,omitempty"`
+	PeakTierName    string `json:"peakTierName,omitempty" bson:"peakTierName,omitempty"`
+	PeakSeason      string `json:"peakSeason,omitempty" bson:"peakSeason,omitempty"`
+	UpdatedAt       int64  `json:"updatedAt" bson:"updatedAt"`
+}
+
+type cachedMMR struct {
+	data      PlayerMMR
 	fetchedAt time.Time
 }
 
@@ -205,6 +227,7 @@ func init() {
 	})
 	r.GET("/api/account/riotid", getAccount)
 	r.GET("/api/player/matches/:puuid", getMatches)
+	r.GET("/api/player/mmr/:puuid", getPlayerMMR)
 	r.GET("/api/leaderboard/:region", getLeaderboard)
 	r.GET("/api/cron/snapshot", snapshotLeaderboard)
 	r.POST("/api/cron/snapshot", snapshotLeaderboard)
@@ -863,6 +886,13 @@ func ensureMongoIndexes(client *mongo.Client) {
 		}); err != nil {
 			log.Printf("playerSyncState index error: %v", err)
 		}
+
+		if _, err := db.Collection("playerMMR").Indexes().CreateOne(ctx, mongo.IndexModel{
+			Keys:    bson.D{{Key: "puuid", Value: 1}},
+			Options: options.Index().SetUnique(true),
+		}); err != nil {
+			log.Printf("playerMMR index error: %v", err)
+		}
 	})
 }
 
@@ -1342,4 +1372,214 @@ func snapshotLeaderboard(c *gin.Context) {
 		"dbConnected":   mongoClient != nil,
 		"snapshotAt":    snapshotAt,
 	})
+}
+
+func parseHenrikMMR(raw []byte, now int64) (*PlayerMMR, error) {
+	var payload struct {
+		Data struct {
+			Current struct {
+				Tier struct {
+					ID   int    `json:"id"`
+					Name string `json:"name"`
+				} `json:"tier"`
+				RR                   int `json:"rr"`
+				LastChange           int `json:"last_change"`
+				Elo                  int `json:"elo"`
+				LeaderboardPlacement *struct {
+					Rank int `json:"rank"`
+				} `json:"leaderboard_placement"`
+			} `json:"current"`
+			Peak struct {
+				Season struct {
+					Short string `json:"short"`
+				} `json:"season"`
+				Tier struct {
+					ID   int    `json:"id"`
+					Name string `json:"name"`
+				} `json:"tier"`
+			} `json:"peak"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, err
+	}
+
+	lbRank := 0
+	if payload.Data.Current.LeaderboardPlacement != nil {
+		lbRank = payload.Data.Current.LeaderboardPlacement.Rank
+	}
+
+	return &PlayerMMR{
+		CurrentTier:     payload.Data.Current.Tier.ID,
+		CurrentTierName: payload.Data.Current.Tier.Name,
+		RR:              payload.Data.Current.RR,
+		LastChange:      payload.Data.Current.LastChange,
+		Elo:             payload.Data.Current.Elo,
+		LeaderboardRank: lbRank,
+		PeakTier:        payload.Data.Peak.Tier.ID,
+		PeakTierName:    payload.Data.Peak.Tier.Name,
+		PeakSeason:      payload.Data.Peak.Season.Short,
+		UpdatedAt:       now,
+	}, nil
+}
+
+func writeMMRJSON(c *gin.Context, m PlayerMMR, fromCache bool) {
+	c.JSON(http.StatusOK, gin.H{
+		"currentTier":     m.CurrentTier,
+		"currentTierName": m.CurrentTierName,
+		"rr":              m.RR,
+		"lastChange":      m.LastChange,
+		"elo":             m.Elo,
+		"leaderboardRank": m.LeaderboardRank,
+		"peakTier":        m.PeakTier,
+		"peakTierName":    m.PeakTierName,
+		"peakSeason":      m.PeakSeason,
+		"updatedAt":       m.UpdatedAt,
+		"fromCache":       fromCache,
+	})
+}
+
+func getPlayerMMR(c *gin.Context) {
+	puuid := strings.TrimSpace(c.Param("puuid"))
+	if puuid == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "puuid가 필요합니다."})
+		return
+	}
+
+	region := strings.ToLower(strings.TrimSpace(c.DefaultQuery("region", "kr")))
+	if !validLeaderboardRegions[region] {
+		region = "kr"
+	}
+	refresh := strings.EqualFold(c.DefaultQuery("refresh", "false"), "true")
+
+	const memCacheTTL = 15 * time.Minute
+	const dbCacheTTL = int64(30 * 60)
+	now := time.Now().Unix()
+
+	if !refresh {
+		mmrCacheMu.RLock()
+		cached, ok := mmrCache[puuid]
+		mmrCacheMu.RUnlock()
+		if ok && time.Since(cached.fetchedAt) < memCacheTTL {
+			writeMMRJSON(c, cached.data, true)
+			return
+		}
+	}
+
+	var staleDoc *PlayerMMR
+	if mongoClient != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		var doc PlayerMMR
+		err := mongoClient.Database("valorant").Collection("playerMMR").
+			FindOne(ctx, bson.M{"puuid": puuid}).
+			Decode(&doc)
+		cancel()
+		if err == nil {
+			staleDoc = &doc
+			if !refresh && doc.UpdatedAt > 0 && (now-doc.UpdatedAt) < dbCacheTTL {
+				mmrCacheMu.Lock()
+				mmrCache[puuid] = cachedMMR{data: doc, fetchedAt: time.Now()}
+				mmrCacheMu.Unlock()
+				writeMMRJSON(c, doc, true)
+				return
+			}
+		}
+	}
+
+	apiURL := fmt.Sprintf(
+		"https://api.henrikdev.xyz/valorant/v3/by-puuid/mmr/%s/pc/%s",
+		url.PathEscape(region),
+		url.PathEscape(puuid),
+	)
+	req, err := http.NewRequest(http.MethodGet, apiURL, nil)
+	if err != nil {
+		if staleDoc != nil {
+			writeMMRJSON(c, *staleDoc, true)
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "MMR 요청 생성 중 오류가 발생했습니다."})
+		return
+	}
+	if henrikAPIKey != "" {
+		req.Header.Add("Authorization", henrikAPIKey)
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		if staleDoc != nil {
+			writeMMRJSON(c, *staleDoc, true)
+			return
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"error": "랭크 정보를 불러오지 못했습니다."})
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		if staleDoc != nil {
+			writeMMRJSON(c, *staleDoc, true)
+			return
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "API 요청 제한(Rate Limit)에 걸렸습니다."})
+			return
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			c.JSON(http.StatusNotFound, gin.H{"error": "랭크 정보를 찾을 수 없습니다."})
+			return
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("랭크 조회 실패 (%d)", resp.StatusCode)})
+		return
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		if staleDoc != nil {
+			writeMMRJSON(c, *staleDoc, true)
+			return
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"error": "랭크 응답 읽기에 실패했습니다."})
+		return
+	}
+
+	parsed, err := parseHenrikMMR(body, now)
+	if err != nil {
+		if staleDoc != nil {
+			writeMMRJSON(c, *staleDoc, true)
+			return
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"error": "랭크 데이터 파싱에 실패했습니다."})
+		return
+	}
+
+	mmrCacheMu.Lock()
+	mmrCache[puuid] = cachedMMR{data: *parsed, fetchedAt: time.Now()}
+	mmrCacheMu.Unlock()
+
+	if mongoClient != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		setDoc := bson.M{
+			"puuid":           puuid,
+			"region":          region,
+			"currentTier":     parsed.CurrentTier,
+			"currentTierName": parsed.CurrentTierName,
+			"rr":              parsed.RR,
+			"lastChange":      parsed.LastChange,
+			"elo":             parsed.Elo,
+			"leaderboardRank": parsed.LeaderboardRank,
+			"peakTier":        parsed.PeakTier,
+			"peakTierName":    parsed.PeakTierName,
+			"peakSeason":      parsed.PeakSeason,
+			"updatedAt":       parsed.UpdatedAt,
+		}
+		_, _ = mongoClient.Database("valorant").Collection("playerMMR").UpdateOne(
+			ctx,
+			bson.M{"puuid": puuid},
+			bson.M{"$set": setDoc},
+			options.Update().SetUpsert(true),
+		)
+		cancel()
+	}
+
+	writeMMRJSON(c, *parsed, false)
 }
