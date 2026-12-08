@@ -300,6 +300,9 @@ func getAccount(c *gin.Context) {
 						cached["previousNames"] = prev
 					}
 				}
+				delete(cached, "_id")
+				delete(cached, "nameLower")
+				delete(cached, "tagLower")
 				c.JSON(http.StatusOK, cached)
 				return
 			}
